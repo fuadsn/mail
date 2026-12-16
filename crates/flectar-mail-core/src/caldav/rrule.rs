@@ -1,9 +1,9 @@
 //! Recurrence expansion for the RRULE subset that covers real-world calendar
 //! data: FREQ=DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL, COUNT, UNTIL and
 //! BYDAY (weekly day lists; monthly ordinals like 2TU / -1FR), one positive
-//! monthly BYMONTHDAY, plus EXDATE and RECURRENCE-ID overrides read from the
-//! raw VCALENDAR. Anything fancier
-//! falls back to the master occurrence only.
+//! monthly BYMONTHDAY, and one yearly BYMONTH with an optional ordinal BYDAY.
+//! EXDATE and RECURRENCE-ID overrides are read from the raw VCALENDAR.
+//! Anything fancier falls back to the master occurrence only.
 //!
 //! Timed expansion iterates the wall-clock time of the event's start, in its
 //! own time zone (see [`SeriesClock`]), so a weekly 09:00 meeting stays at
@@ -49,7 +49,9 @@ struct Rule {
     bydays: Vec<(i32, Weekday)>,
     /// One explicit monthly day; missing dates are skipped, not clamped.
     bymonthday: Option<u32>,
-    /// true when the rule has parts we don't support (BYSETPOS, BYMONTH…)
+    /// Single month for a yearly rule.
+    bymonth: Option<u32>,
+    /// true when the rule has parts we don't support (e.g. BYSETPOS)
     unsupported: bool,
 }
 
@@ -74,6 +76,7 @@ fn parse_rule(rrule: &str) -> Option<Rule> {
         until_ms: None,
         bydays: Vec::new(),
         bymonthday: None,
+        bymonth: None,
         unsupported: false,
     };
     let mut saw_freq = false;
@@ -107,6 +110,18 @@ fn parse_rule(rrule: &str) -> Option<Rule> {
                     rule.unsupported = true;
                 }
             }
+            "BYMONTH" => {
+                if rule.bymonth.is_some() {
+                    rule.unsupported = true;
+                }
+                rule.bymonth = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|month| (1..=12).contains(month));
+                if rule.bymonth.is_none() {
+                    rule.unsupported = true;
+                }
+            }
             "BYDAY" => {
                 for tok in v.split(',') {
                     let tok = tok.trim().to_ascii_uppercase();
@@ -128,11 +143,18 @@ fn parse_rule(rrule: &str) -> Option<Rule> {
                 }
             }
             "WKST" | "BYHOUR" | "BYMINUTE" | "BYSECOND" => {}
-            _ => rule.unsupported = true, // BYSETPOS, BYMONTH, …
+            _ => rule.unsupported = true, // BYSETPOS, BYWEEKNO, …
         }
     }
     if rule.bymonthday.is_some() && (rule.freq != Freq::Monthly || !rule.bydays.is_empty()) {
         rule.unsupported = true;
+    }
+    if rule.bymonth.is_some() {
+        match (rule.freq, rule.bydays.as_slice()) {
+            (Freq::Yearly, []) => {}
+            (Freq::Yearly, [(ord, _)]) if (-5..=5).contains(ord) && *ord != 0 => {}
+            _ => rule.unsupported = true,
+        }
     }
     saw_freq.then_some(rule)
 }
@@ -249,22 +271,31 @@ fn candidates(rule: &Rule, dtstart: NaiveDateTime, horizon: NaiveDateTime) -> Ve
         }
         Freq::Yearly => {
             let mut year = dtstart.year();
-            loop {
-                if let Some(date) =
-                    chrono::NaiveDate::from_ymd_opt(year, dtstart.month(), dtstart.day())
-                {
-                    let cand = date.and_time(time);
-                    if cand >= dtstart {
-                        if cand > horizon || out.len() >= MAX_CANDIDATES {
-                            break;
-                        }
-                        out.push(cand);
-                    }
-                }
-                year += rule.interval as i32;
-                if out.len() >= MAX_CANDIDATES {
+            let month = rule.bymonth.unwrap_or(dtstart.month());
+            for _ in 0..MAX_CANDIDATES {
+                if year > horizon.year() {
                     break;
                 }
+                let date = match (rule.bymonth, rule.bydays.as_slice()) {
+                    (Some(_), [(ord, day)]) => nth_weekday(year, month, *ord, *day),
+                    _ => chrono::NaiveDate::from_ymd_opt(year, month, dtstart.day()),
+                };
+                if let Some(date) = date {
+                    let candidate = date.and_time(time);
+                    if candidate > horizon {
+                        break;
+                    }
+                    if candidate >= dtstart {
+                        out.push(candidate);
+                    }
+                }
+                let Some(next_year) = i32::try_from(rule.interval)
+                    .ok()
+                    .and_then(|interval| year.checked_add(interval))
+                else {
+                    break;
+                };
+                year = next_year;
             }
         }
     }
