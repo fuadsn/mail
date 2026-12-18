@@ -163,6 +163,9 @@ CREATE INDEX idx_calendar_actions_due
     Migration::Plain(include_str!("migrations/calendar_013_server_copies.sql")),
     Migration::Plain(include_str!("migrations/calendar_014_editor_metadata.sql")),
     Migration::Plain(include_str!("migrations/calendar_015_reads_by_index.sql")),
+    Migration::Plain(include_str!(
+        "migrations/calendar_016_invite_lookup_index.sql"
+    )),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -346,6 +349,46 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .unwrap();
         assert_eq!(integrity, "ok");
+        assert!(!foreign_key_violations(&conn));
+    }
+
+    #[test]
+    fn invite_lookup_upgrade_keeps_existing_events_and_indexes_both_keys() {
+        let mut conn = staged(16);
+        conn.execute_batch(
+            "INSERT INTO calendar_events
+               (id, account_id, message_id, ical_uid, starts_at)
+             VALUES (1, 7, NULL, 'shared', 1000),
+                    (2, 7, 20, 'shared', 2000),
+                    (3, 8, 30, 'shared', 3000);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA index_info('idx_events_account')")
+            .unwrap()
+            .query_map([], |row| row.get(2))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(columns, ["account_id", "ical_uid"]);
+
+        let lookup = |account| {
+            super::super::repo::calendar::version(&conn, account, "shared")
+                .unwrap()
+                .map(|version| version.event.id)
+        };
+        assert_eq!(lookup(7), Some(2));
+        assert_eq!(lookup(8), Some(3));
+        assert_eq!(lookup(9), None);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM calendar_events", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            3
+        );
         assert!(!foreign_key_violations(&conn));
     }
 
